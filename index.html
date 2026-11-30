@@ -181,6 +181,8 @@ details.xc .what{font-size:.88rem;color:var(--muted);border-top:1px solid var(--
 .wgo{width:100%;margin-top:18px;padding:14px;font-size:1.1rem}
 #wMsg{min-height:1.2em;margin-top:10px}
 .dirbtns{display:flex;gap:8px;margin:4px 0 0}.dirbtns .btn{flex:1;text-align:center;text-decoration:none;padding:12px 10px}
+.wband{margin-top:26px;padding-top:18px;border-top:1px solid var(--line)}
+.wbandbtns{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 </style>
 </head>
 <body>
@@ -197,6 +199,8 @@ details.xc .what{font-size:.88rem;color:var(--muted);border-top:1px solid var(--
     <label class="field"><span>Search radius</span><select id="wRad"></select></label>
     <button class="btn primary wgo" id="wGo">Get forecast</button>
     <p class="small" id="wMsg" role="status"></p>
+    <div class="wband"><p class="small" style="margin:0 0 8px">Scouted spots in Bandito? Forecast just those as ridge sites.</p>
+      <div class="wbandbtns"><button class="btn" id="wBandito">Import from Bandito</button><button class="btn" id="wBanditoLast" hidden></button></div></div>
   </div>
 </section>
 <header>
@@ -725,7 +729,7 @@ const star=s=>windMult(s)===1?'':'<span class="star">*</span>';
 function facts(s,day){
   const p=day.peak;const f=[`<span>${U.spd(p.ws)}${star(s)} ${dirName(p.wd)}${p.gust-p.ws>10?`, gusts ${U.spd(p.gust)}${star(s)}`:''}</span>`];
   if(day.type==='thermal'||p.climb>0.5)f.push(`<span>top ${U.altN(p.top)}</span>`,`<span>${p.climb>=0.1?U.climb(p.climb)+' climbs':'weak lift'}</span>`);
-  f.push(`<span>${U.dist(s.km)} away</span>`);return f.join('');
+  if(s.km!=null)f.push(`<span>${U.dist(s.km)} away</span>`);return f.join('');
 }
 
 function render(){
@@ -965,7 +969,7 @@ function showDetail(id){
       ${s.url?`<a href="${esc(s.url)}" target="_blank" rel="noopener">Site guide</a>`:''}
     </div>
     <dl>
-      <dt>Launch</dt><dd>${U.altN(s.alt||0)}, ${U.dist(s.km)} away</dd>
+      <dt>Launch</dt><dd>${U.altN(s.alt||0)}${s.km!=null?`, ${U.dist(s.km)} away`:''}</dd>
       <dt>Good winds</dt><dd>${esc(dirsText(s.dirs))}${s.dirSrc?` <span class="small">(${esc(s.dirSrc)})</span>`:''}</dd>
       <dt>Flying types</dt><dd>${s.types.map(t=>TYPE_LABEL[t]).join(', ')}</dd>
       ${s.req?`<dt>Requirements</dt><dd>${esc(s.req)}</dd>`:''}
@@ -1067,12 +1071,14 @@ function askLocation(msg){
 
 async function load(keepDay=true){
   if(loading)return;loading=true;
-  const {lat,lon,name}=settings.loc;
+  const bandito=MODE==='bandito';
+  const {lat,lon,name}=settings.loc||{};
   const main=$('#main');
-  $('#where').innerHTML=`${locButton(name)}<span>${U.dist(settings.radiusKm)} radius</span>`;
+  const whereBase=()=>bandito?`<button class="locbtn" id="exitBandito">Bandito import</button><span>back to all sites</span>`:`${locButton(name)}<span>${U.dist(settings.radiusKm)} radius</span>`;
+  $('#where').innerHTML=whereBase();
   try{
-    main.innerHTML=`<div class="status"><h2>Finding sites</h2><p>Checking club guides, BHGC, Paragliding Earth and OpenStreetMap…</p></div>`;
-    SITES=await gatherSites(lat,lon,settings.radiusKm);
+    main.innerHTML=`<div class="status"><h2>Finding sites</h2><p>${bandito?'Loading your Bandito sites\u2026':'Checking club guides, BHGC, Paragliding Earth and OpenStreetMap\u2026'}</p></div>`;
+    SITES=bandito?await banditoSites():await gatherSites(lat,lon,settings.radiusKm);
     if(SITES.length){
       main.innerHTML=`<div class="status"><h2>Reading the forecast</h2><p id="prog">Getting forecasts for ${SITES.length} sites…</p></div>`;
       await fetchWeather(SITES,(i,n)=>{const e=$('#prog');if(e)e.textContent=`Getting forecasts for ${n} sites (${i} done)…`});
@@ -1081,7 +1087,7 @@ async function load(keepDay=true){
       if(!keepDay||!DAYKEYS.includes(curDay))curDay=DAYKEYS[0];
     }
     const now=new Date();
-    $('#where').innerHTML=`${locButton(name)}<span>${U.dist(settings.radiusKm)} radius</span><span>${SITES.length} sites</span><span>Updated ${now.toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})}</span>`;
+    $('#where').innerHTML=(bandito?`<span class="adj" style="margin:0">Bandito sites</span>`:`${locButton(name)}<span>${U.dist(settings.radiusKm)} radius</span>`)+`<span>${SITES.length} sites</span><span>Updated ${now.toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})}</span>`+(bandito?`<button class="locbtn" id="exitBandito">Back to all sites</button>`:'');
     render();
   }catch(e){
     console.error(e);
@@ -1090,8 +1096,52 @@ async function load(keepDay=true){
   }finally{loading=false}
 }
 
-$('#refreshBtn').onclick=()=>{if(settings.loc)load(true);else showWelcome()};
+$('#refreshBtn').onclick=()=>{if(MODE==='bandito'||settings.loc)load(true);else showWelcome()};
+document.addEventListener('click',e=>{if(e.target.closest('#exitBandito')){MODE='normal';showWelcome()}});
 $('#settingsBtn').onclick=showSettings;
+
+/* ---------- Bandito import: forecast only the spots exported from Bandito ---------- */
+let MODE='normal';
+function parseBandito(txt){
+  let arr;try{arr=JSON.parse(txt)}catch(e){throw new Error('That file isn\u2019t valid JSON.')}
+  if(!Array.isArray(arr))throw new Error('Expected a list of sites (a JSON array).');
+  const out=[];const seen=new Set();
+  arr.forEach((x,k)=>{
+    if(!x||typeof x!=='object')return;
+    const lat=+x.lat,lon=+x.lon,f=+x.facing;
+    if(!isFinite(lat)||!isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180||!isFinite(f))return;
+    let name=String(x.name||`Bandito spot ${k+1}`).slice(0,80);while(seen.has(name))name+=' (2)';seen.add(name);
+    const w=Array.isArray(x.wind_mph)&&x.wind_mph.length===2&&x.wind_mph.every(v=>isFinite(+v))?x.wind_mph.map(Number):[8,15];
+    out.push({name,lat,lon,facing:((f%360)+360)%360,elev_ft:isFinite(+x.elev_ft)&&x.elev_ft!==null?+x.elev_ft:null,wind_mph:[Math.min(w[0],w[1]),Math.max(w[0],w[1])],
+      slope_deg:isFinite(+x.slope_deg)&&x.slope_deg!==null?+x.slope_deg:null,lz:isFinite(+x.lz_lat)&&isFinite(+x.lz_lon)&&x.lz_lat!=null?{lat:+x.lz_lat,lon:+x.lz_lon}:null});
+  });
+  if(!out.length)throw new Error('No usable sites found. Each needs name, lat, lon and facing.');
+  return out.slice(0,50);
+}
+async function banditoSites(){
+  const saved=store.get('bandito',null);if(!saved)return [];
+  const list=saved.sites.map((b,k)=>{
+    const i=Math.round(b.facing/22.5)%16;const a=new Array(16).fill(0);a[i]=2;a[(i+1)%16]=2;a[(i+15)%16]=2;a[(i+2)%16]=1;a[(i+14)%16]=1;
+    const [lo,hi]=b.wind_mph;
+    return {id:'x-'+slug(b.name)+'-'+k,name:b.name,lat:b.lat,lon:b.lon,alt:b.elev_ft!=null?b.elev_ft/FT_PER_M:null,types:['ridge'],dirs:a,
+      dirSrc:`Bandito (slope faces ${Math.round(b.facing)}\u00b0 ${DIRS[i]})`,wind:[Math.max(0,lo-1.5),lo,hi,hi+4].map(v=>v*KMH_PER_MPH),
+      lz:b.lz,note:b.slope_deg!=null?`Slope about ${Math.round(b.slope_deg)}\u00b0 near launch.`:'',req:'',url:'',source:`Bandito export, ${saved.file||'imported'}`,cams:[]};
+  });
+  for(const s of list){const o=overrides[s.id];if(!o)continue;if(o.dirs){s.dirs=o.dirs.slice();s.dirSrc='your edit'}if(o.types)s.types=o.types;if(o.note)s.userNote=o.note;if(o.hidden)s.hidden=true}
+  const vis=list.filter(s=>!s.hidden);
+  await fillTerrain(vis);
+  vis.forEach(s=>{s.km=settings.loc?distKm(settings.loc.lat,settings.loc.lon,s.lat,s.lon):null});
+  return vis;
+}
+function importBandito(){
+  const inp=document.createElement('input');inp.type='file';inp.accept='.json,application/json';
+  inp.onchange=async()=>{const f=inp.files&&inp.files[0];if(!f)return;
+    try{const sites=parseBandito(await f.text());store.set('bandito',{t:Date.now(),file:f.name,sites});startBandito()}
+    catch(e){$('#wMsg').textContent=e.message}};
+  inp.click();
+}
+function startBandito(){MODE='bandito';hideWelcome();load(false)}
+
 /* ---------- welcome screen (shown every time the app opens) ---------- */
 let wPick={gps:true};
 function showWelcome(){
@@ -1102,6 +1152,7 @@ function showWelcome(){
   $('#wRad').innerHTML=opts.map(k=>`<option value="${k}" ${k===near?'selected':''}>${U.dist(k)}</option>`).join('');
   $('#wCity').value='';$('#wRes').innerHTML='';$('#wMsg').textContent='';$('#wNear').setAttribute('aria-pressed','true');
   $('#welcome').classList.add('open');document.body.style.overflow='hidden';
+  const bl=store.get('bandito',null);const lb=$('#wBanditoLast');if(bl&&bl.sites&&bl.sites.length){lb.hidden=false;lb.textContent=`Use last import (${bl.sites.length} sites, ${new Date(bl.t).toLocaleDateString(undefined,{month:'short',day:'numeric'})})`}else lb.hidden=true;
 }
 function hideWelcome(){$('#welcome').classList.remove('open');document.body.style.overflow=''}
 $('#wNear').onclick=()=>{wPick={gps:true};$('#wNear').setAttribute('aria-pressed','true');$('#wCity').value='';$('#wRes').innerHTML=''};
@@ -1115,7 +1166,7 @@ $('#wCity').oninput=e=>{clearTimeout(wT);const q=e.target.value.trim();
   catch(err){$('#wRes').innerHTML='<p class="small">City search is unavailable right now.</p>'}},300)};
 $('#wCity').onkeydown=e=>{if(e.key==='Enter'){const f=$('#wRes').querySelector('button');if(f)f.click()}};
 $('#wGo').onclick=()=>{
-  settings.radiusKm=+$('#wRad').value;
+  MODE='normal';settings.radiusKm=+$('#wRad').value;
   if(!wPick.gps){if($('#wCity').value.trim()&&wPick.lat==null){$('#wMsg').textContent='Pick a city from the list first.';return}
     settings.loc={lat:wPick.lat,lon:wPick.lon,name:wPick.name};saveSettings();hideWelcome();load(false);return}
   if(!navigator.geolocation){$('#wMsg').textContent='This browser can\u2019t share your location. Search for a city instead.';return}
@@ -1128,6 +1179,7 @@ $('#wGo').onclick=()=>{
         :err&&err.code===2?'Your device couldn\u2019t work out where you are. Check that Location Services is on for your browser in your system settings, or search for a city.'
         :'Finding your location took too long. Try again, or search for a city.'},{timeout:15000,maximumAge:6e5,enableHighAccuracy:false});
 };
+$('#wBandito').onclick=importBandito;$('#wBanditoLast').onclick=startBandito;
 showWelcome();
 </script>
 </body>
